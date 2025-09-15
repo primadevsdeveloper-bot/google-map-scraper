@@ -1,0 +1,5 @@
+0000000000000000000000000000000000000000 f2db7b381ef58ece5481dc2b7181e10555ea769e fanogo7680 <47577142-fanogo7680@users.noreply.replit.com> 1757836591 +0000	commit (initial): Initial commit
+f2db7b381ef58ece5481dc2b7181e10555ea769e 0b569360eb071cbe1512f23fbcf90d1cb9754e1b fanogo7680 <47577142-fanogo7680@users.noreply.replit.com> 1757836709 +0000	commit: Add core UI components and update application structure
+0b569360eb071cbe1512f23fbcf90d1cb9754e1b bace67577259e582a46082c7d6f812568cb28be3 fanogo7680 <47577142-fanogo7680@users.noreply.replit.com> 1757837235 +0000	commit: Fix issue with scraped profile details not appearing on dashboard
+bace67577259e582a46082c7d6f812568cb28be3 06f8828b0e8da7a29adb772a50b785300f73e633 fanogo7680 <47577142-fanogo7680@users.noreply.replit.com> 1757837329 +0000	commit: Fix issue where scraped profiles are not displayed on the dashboard
+06f8828b0e8da7a29adb772a50b785300f73e633 78746da9783a4a8bcdb1611899a21fd222aa2ac4 fanogo7680 <47577142-fanogo7680@users.noreply.replit.com> 1757837369 +0000	commit: Add feature to select multiple items from a list
