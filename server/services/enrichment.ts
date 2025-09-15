@@ -1,8 +1,15 @@
 import axios from 'axios';
 import * as cheerio from 'cheerio';
 import { InsertContactEnrichment, InsertLeadsEnrichment } from '@shared/schema';
+import { Browser } from 'puppeteer';
 
 export class ContactEnrichmentService {
+  private browser: Browser | null;
+
+  constructor(browser: Browser | null) {
+    this.browser = browser;
+  }
+
   private readonly socialPlatforms = {
     instagram: ['instagram.com/', 'ig.me/', 'instagr.am/'],
     facebook: ['facebook.com/', 'fb.com/', 'fb.me/', 'm.facebook.com/'],
@@ -207,60 +214,6 @@ export class ContactEnrichmentService {
       return urlObj.toString();
     } catch {
       return url; // Return original if URL parsing fails
-    }
-  }
-
-  private async extractSocialLinksFromWebsite(website: string): Promise<Partial<InsertContactEnrichment>> {
-    try {
-      const response = await axios.get(website, {
-        timeout: 10000,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
-      });
-
-      const $ = cheerio.load(response.data);
-      const socialLinks: Partial<InsertContactEnrichment> = {
-        instagrams: [],
-        facebooks: [],
-        linkedIns: [],
-        youtubes: [],
-        tiktoks: [],
-        twitters: [],
-        pinterests: [],
-      };
-
-      // Extract social media links from href attributes
-      $('a[href]').each((_, element) => {
-        const href = $(element).attr('href') || '';
-        
-        if (href.includes('instagram.com/')) {
-          socialLinks.instagrams!.push(this.normalizeUrl(href));
-        } else if (href.includes('facebook.com/')) {
-          socialLinks.facebooks!.push(this.normalizeUrl(href));
-        } else if (href.includes('linkedin.com/')) {
-          socialLinks.linkedIns!.push(this.normalizeUrl(href));
-        } else if (href.includes('youtube.com/') || href.includes('youtu.be/')) {
-          socialLinks.youtubes!.push(this.normalizeUrl(href));
-        } else if (href.includes('tiktok.com/')) {
-          socialLinks.tiktoks!.push(this.normalizeUrl(href));
-        } else if (href.includes('twitter.com/') || href.includes('x.com/')) {
-          socialLinks.twitters!.push(this.normalizeUrl(href));
-        } else if (href.includes('pinterest.com/')) {
-          socialLinks.pinterests!.push(this.normalizeUrl(href));
-        }
-      });
-
-      // Remove duplicates
-      Object.keys(socialLinks).forEach(key => {
-        const links = socialLinks[key as keyof typeof socialLinks] as string[];
-        socialLinks[key as keyof typeof socialLinks] = Array.from(new Set(links)) as any;
-      });
-
-      return socialLinks;
-    } catch (error) {
-      console.error('Error extracting social links:', error);
-      return {};
     }
   }
 
@@ -710,56 +663,68 @@ export class ContactEnrichmentService {
   }
 
   private async extractFromSinglePage(url: string): Promise<Partial<InsertContactEnrichment>> {
-    const maxRetries = 2;
-    let lastError: any;
-
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (this.browser) {
+      // Use Puppeteer if browser is available
+      const page = await this.browser.newPage();
       try {
-        const response = await axios.get(url, {
-          timeout: 10000,
-          maxRedirects: 5,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-          },
-          validateStatus: (status) => status < 400 // Accept redirects but not 4xx/5xx
-        });
-
-        const $ = cheerio.load(response.data);
+        await page.goto(url, { waitUntil: 'networkidle2', timeout: 20000 });
+        const content = await page.content();
+        const $ = cheerio.load(content);
         
-        // Extract structured data, social links, and contact info in parallel
         const [structuredData, socialLinks, contactInfo, mailtoLinks] = await Promise.all([
-          this.extractStructuredData($),
-          this.extractSocialLinksFromPage($),
-          this.extractContactInfoFromPage($),
-          this.extractMailtoLinks($)
+            this.extractStructuredData($),
+            this.extractSocialLinksFromPage($),
+            this.extractContactInfoFromPage($),
+            this.extractMailtoLinks($)
         ]);
 
-        // Merge results properly
         const result: Partial<InsertContactEnrichment> = {
-          instagrams: [...(structuredData.instagrams || []), ...(socialLinks.instagrams || [])],
-          facebooks: [...(structuredData.facebooks || []), ...(socialLinks.facebooks || [])],
-          linkedIns: [...(structuredData.linkedIns || []), ...(socialLinks.linkedIns || [])],
-          youtubes: [...(structuredData.youtubes || []), ...(socialLinks.youtubes || [])],
-          tiktoks: [...(structuredData.tiktoks || []), ...(socialLinks.tiktoks || [])],
-          twitters: [...(structuredData.twitters || []), ...(socialLinks.twitters || [])],
-          pinterests: [...(structuredData.pinterests || []), ...(socialLinks.pinterests || [])],
-          emails: [...(structuredData.emails || []), ...(contactInfo.emails || []), ...(mailtoLinks || [])],
-          additionalPhones: [...(structuredData.additionalPhones || []), ...(contactInfo.phones || [])],
+            instagrams: [...(structuredData.instagrams || []), ...(socialLinks.instagrams || [])],
+            facebooks: [...(structuredData.facebooks || []), ...(socialLinks.facebooks || [])],
+            linkedIns: [...(structuredData.linkedIns || []), ...(socialLinks.linkedIns || [])],
+            youtubes: [...(structuredData.youtubes || []), ...(socialLinks.youtubes || [])],
+            tiktoks: [...(structuredData.tiktoks || []), ...(socialLinks.tiktoks || [])],
+            twitters: [...(structuredData.twitters || []), ...(socialLinks.twitters || [])],
+            pinterests: [...(structuredData.pinterests || []), ...(socialLinks.pinterests || [])],
+            emails: [...(structuredData.emails || []), ...(contactInfo.emails || []), ...(mailtoLinks || [])],
+            additionalPhones: [...(structuredData.additionalPhones || []), ...(contactInfo.phones || [])],
         };
+        return result;
 
+      } catch (error) {
+        console.warn(`Puppeteer failed to extract from ${url}:`, error.message);
+        return {}; // Return empty on failure
+      } finally {
+        await page.close();
+      }
+    } else {
+      // Fallback to axios/cheerio
+      try {
+        const response = await axios.get(url, { timeout: 10000 });
+        const $ = cheerio.load(response.data);
+        const [structuredData, socialLinks, contactInfo, mailtoLinks] = await Promise.all([
+            this.extractStructuredData($),
+            this.extractSocialLinksFromPage($),
+            this.extractContactInfoFromPage($),
+            this.extractMailtoLinks($)
+        ]);
+        const result: Partial<InsertContactEnrichment> = {
+            instagrams: [...(structuredData.instagrams || []), ...(socialLinks.instagrams || [])],
+            facebooks: [...(structuredData.facebooks || []), ...(socialLinks.facebooks || [])],
+            linkedIns: [...(structuredData.linkedIns || []), ...(socialLinks.linkedIns || [])],
+            youtubes: [...(structuredData.youtubes || []), ...(socialLinks.youtubes || [])],
+            tiktoks: [...(structuredData.tiktoks || []), ...(socialLinks.tiktoks || [])],
+            twitters: [...(structuredData.twitters || []), ...(socialLinks.twitters || [])],
+            pinterests: [...(structuredData.pinterests || []), ...(socialLinks.pinterests || [])],
+            emails: [...(structuredData.emails || []), ...(contactInfo.emails || []), ...(mailtoLinks || [])],
+            additionalPhones: [...(structuredData.additionalPhones || []), ...(contactInfo.phones || [])],
+        };
         return result;
       } catch (error) {
-        lastError = error;
-        if (attempt < maxRetries) {
-          // Wait before retry with exponential backoff
-          await this.delay(Math.pow(2, attempt) * 1000);
-        }
+        console.warn(`Axios failed to extract from ${url}:`, error.message);
+        return {};
       }
     }
-
-    // If all retries failed, log error and return empty result
-    console.warn(`Failed to extract from ${url} after ${maxRetries + 1} attempts:`, lastError?.message);
-    return {};
   }
 }
 

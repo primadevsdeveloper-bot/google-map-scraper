@@ -73,13 +73,11 @@ export class GoogleMapsScraper {
   async initialize(): Promise<void> {
     this.browser = await puppeteer.launch({
       headless: true,
-      executablePath: '/nix/store/qa9cnw4v5xkxyip6mb9kxqfq1z4x2dx1-chromium-138.0.7204.100/bin/chromium',
       args: [
         '--no-sandbox',
         '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
         '--disable-web-security',
-        '--disable-features=VizDisplayCompositor',
       ],
     });
     this.page = await this.browser.newPage();
@@ -91,6 +89,10 @@ export class GoogleMapsScraper {
     
     // Set viewport
     await this.page.setViewport({ width: 1366, height: 768 });
+  }
+
+  getBrowser(): Browser | null {
+    return this.browser;
   }
 
   async scrapeBusinesses(
@@ -116,6 +118,9 @@ export class GoogleMapsScraper {
         break;
       case 'coordinates':
         results = await this.scrapeByCoordinates(options, onProgress);
+        break;
+      case 'customGeolocation':
+        results = await this.scrapeByGeoJSON(options, onProgress);
         break;
       default:
         throw new Error(`Unsupported search method: ${searchMethod}`);
@@ -313,136 +318,54 @@ export class GoogleMapsScraper {
   private async searchSingleTerm(query: string, maxResults: number, options: ScrapingOptions): Promise<InsertBusinessResult[]> {
     if (!this.page) throw new Error('Page not initialized');
 
-    // Construct search URL with locale support
-    const baseUrl = `https://www.google.com/maps/search/${encodeURIComponent(query)}`;
-    const urlParams = new URLSearchParams();
+    // --- 1. Initial Search and Grid Setup ---
+    const initialSearchUrl = `https://www.google.com/maps/search/${encodeURIComponent(query)}`;
+    await this.page.goto(initialSearchUrl, { waitUntil: 'networkidle2', timeout: 45000 });
     
-    if (options.language) {
-      urlParams.append('hl', options.language);
-    }
-    if (options.countryCode) {
-      urlParams.append('gl', options.countryCode.toUpperCase());
-    }
-    
-    const searchUrl = urlParams.toString() ? `${baseUrl}?${urlParams.toString()}` : baseUrl;
-    
-    try {
-      // Navigate with extended timeout and retry on failure
-      await this.page.goto(searchUrl, { 
-        waitUntil: 'networkidle2', 
-        timeout: 30000 
-      });
+    // It's crucial to handle consent dialogs right after the first navigation
+    await this.handleConsentDialog();
 
-      // Handle consent dialog if present
+    const redirectedUrl = this.page.url();
+    const zoom = this.getUrlZoom(redirectedUrl);
+    const latLngMatch = redirectedUrl.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+
+    if (!latLngMatch) {
+      console.warn("Could not extract coordinates from URL, falling back to simple scroll.");
+      // Fallback to the old method if we can't get coordinates
+      return this.scrapeByScrolling(query, maxResults, options);
+    }
+
+    const [, lat, lng] = latLngMatch.map(parseFloat);
+    const gridPoints = await this.getGridPoints(lat, lng, zoom);
+    const allBusinesses = new Map<string, InsertBusinessResult>();
+
+    // --- 2. Iterate Through Grid Points ---
+    for (const point of gridPoints) {
+      if (allBusinesses.size >= maxResults) break;
+
+      const gridSearchUrl = `https://www.google.com/maps/search/${encodeURIComponent(options.searchTerms.join(','))}/@${point.lat},${point.lng},${zoom}z`;
+
       try {
-        await this.delay(2000); // Wait for any consent dialog to appear
+        await this.page.goto(gridSearchUrl, { waitUntil: 'networkidle2', timeout: 30000 });
         
-        // Try multiple consent button selectors
-        const consentSelectors = [
-          'button:has-text("Accept all")',
-          'button:has-text("I agree")',
-          'button:has-text("AGREE")',
-          '[aria-label*="Accept"], [aria-label*="Agree"]',
-          'form[action*="consent"] button',
-          '#introAgreeButton',
-          '[data-testid*="accept"], [data-testid*="consent"]',
-          'button[jsname*="consent"]'
-        ];
+        // Wait for results to load
+        await this.page.waitForFunction(() => document.querySelector('div[role="feed"]')?.childElementCount > 0, { timeout: 15000 });
         
-        for (const selector of consentSelectors) {
-          try {
-            const consentButton = await this.page.$(selector);
-            if (consentButton) {
-              console.log(`Found consent dialog, clicking: ${selector}`);
-              await consentButton.click();
-              await this.delay(1500); // Wait for dialog to close
-              break;
-            }
-          } catch (error) {
-            // Continue to next selector if this one fails
-            continue;
-          }
-        }
+        const businessesOnPage = await this.scrapeByScrolling(query, maxResults, options, true); // `true` for isGridSearch
         
-        // Alternative: try clicking any button containing consent-related text
-        await this.page.evaluate(() => {
-          const buttons = Array.from(document.querySelectorAll('button'));
-          const consentButton = buttons.find(btn => 
-            /(accept all|i agree|agree|accept|allow)/i.test(btn.textContent || '')
-          );
-          if (consentButton) {
-            console.log('Found consent button via text content');
-            (consentButton as HTMLElement).click();
+        businessesOnPage.forEach(business => {
+          if (business.placeId && !allBusinesses.has(business.placeId)) {
+            allBusinesses.set(business.placeId, business);
           }
         });
-        
-        await this.delay(1000);
-      } catch (consentError) {
-        // Consent handling is optional - continue if it fails
-        console.log('Consent dialog handling completed or not needed');
-      }
 
-      // Replace fragile waitForSelector with robust waitForFunction
-      await this.page.waitForFunction(() => {
-        const feed = document.querySelector('div[role="feed"]');
-        if (!feed) return false;
-        const anchors = feed.querySelectorAll('a.hfpxzc, a[href*="/maps/place/"]');
-        return anchors.length > 0;
-      }, { timeout: 45000 });
-      
-      console.log('Search results loaded successfully');
-
-    } catch (error) {
-      if (error instanceof Error) {
-        if (error.message.includes('timeout')) {
-          throw new Error(`Page load timeout for query: ${query}`);
-        } else if (error.message.includes('net::ERR_')) {
-          throw new Error(`Network error loading page for query: ${query}`);
-        }
+      } catch (error) {
+        console.warn(`Could not scrape grid point ${point.lat},${point.lng}:`, error);
+        continue;
       }
-      throw new Error(`Failed to load search page for query: ${query} - ${error}`);
     }
 
-    const businesses: InsertBusinessResult[] = [];
-    let lastHeight = 0;
-    let noNewResultsCount = 0;
-
-    while (businesses.length < maxResults && noNewResultsCount < 3) {
-      // Scroll to load more results - target the feed first, fallback to pane
-      await this.page.evaluate(() => {
-        const feed = document.querySelector('div[role="feed"]') || document.querySelector('#pane .m6QErb') || document.querySelector('#pane');
-        if (feed) {
-          feed.scrollTop = feed.scrollHeight;
-        }
-      });
-
-      await this.delay(2000);
-
-      // Extract business data from current view
-      const newBusinesses = await this.extractBusinessData();
-      
-      // Add new businesses that aren't already in the results
-      for (const business of newBusinesses) {
-        if (!businesses.some(b => b.placeId === business.placeId)) {
-          businesses.push(business);
-        }
-      }
-
-      // Check if we've reached the end of results
-      const currentHeight = await this.page.evaluate(() => {
-        const feed = document.querySelector('div[role="feed"]') || document.querySelector('#pane .m6QErb') || document.querySelector('#pane');
-        return feed ? feed.scrollHeight : 0;
-      });
-
-      if (currentHeight === lastHeight) {
-        noNewResultsCount++;
-      } else {
-        noNewResultsCount = 0;
-      }
-      lastHeight = currentHeight;
-    }
-
-    return businesses;
+    return Array.from(allBusinesses.values());
   }
 
   private async extractBusinessData(): Promise<InsertBusinessResult[]> {
@@ -699,713 +622,117 @@ export class GoogleMapsScraper {
   async getBusinessDetails(placeId: string, options?: ScrapingOptions): Promise<Partial<InsertBusinessResult>> {
     if (!this.page) throw new Error('Page not initialized');
 
-    // Apply language and region parameters to URL for locale support
-    const baseUrl = `https://www.google.com/maps/place/?q=place_id:${placeId}`;
-    const urlParams = new URLSearchParams();
-    
-    if (options?.language) {
-      urlParams.append('hl', options.language);
-    }
-    if (options?.countryCode) {
-      urlParams.append('gl', options.countryCode.toUpperCase());
-    }
-    
-    const detailsUrl = urlParams.toString() ? `${baseUrl}&${urlParams.toString()}` : baseUrl;
-    
-    // Set Accept-Language header for better locale support  
-    if (options?.language) {
-      const locale = options.countryCode ? `${options.language}-${options.countryCode.toUpperCase()}` : options.language;
-      await this.page.setExtraHTTPHeaders({
-        'Accept-Language': `${locale},${options.language};q=0.9,en;q=0.8`
-      });
-    }
-    
+    const detailsUrl = `https://www.google.com/maps/place/?q=place_id:${placeId}`;
     await this.page.goto(detailsUrl, { waitUntil: 'networkidle2' });
 
-    // Wait for details to load
-    await this.delay(3000);
-
-    // Extract option values to pass into browser context
-    const enableReviews = !options || options.enableReviews !== false;
-    const includePeopleAlsoSearch = !options || options.includePeopleAlsoSearch !== false;
-
-    const details = await this.page.evaluate((enableReviews, includePeopleAlsoSearch) => {
-      const details: any = {};
-
-      // Extract phone number
-      const phoneElement = document.querySelector('[data-item-id*="phone"]');
-      if (phoneElement) {
-        const phoneText = phoneElement.textContent?.trim() || '';
-        details.phone = phoneText;
-        details.phoneUnformatted = phoneText.replace(/\D/g, '');
-      }
-
-      // Extract website
-      const websiteElement = document.querySelector('[data-item-id*="authority"]');
-      if (websiteElement) {
-        const websiteLink = websiteElement.querySelector('a');
-        details.website = websiteLink?.getAttribute('href') || null;
-      }
-
-      // Extract detailed address components
-      const addressElement = document.querySelector('[data-item-id*="address"]');
-      if (addressElement) {
-        const fullAddress = addressElement.textContent?.trim() || '';
-        const addressParts = fullAddress.split(',');
-        
-        if (addressParts.length >= 2) {
-          details.street = addressParts[0]?.trim();
-          details.city = addressParts[addressParts.length - 2]?.trim();
-          const lastPart = addressParts[addressParts.length - 1]?.trim();
-          
-          // Extract postal code and state from last part
-          const stateZipMatch = lastPart.match(/([A-Z]{2})\s+(\d{5})/);
-          if (stateZipMatch) {
-            details.state = stateZipMatch[1];
-            details.postalCode = stateZipMatch[2];
-          }
-        }
-      }
-
-      // Extract Plus Code
-      const plusCodeElement = document.querySelector('[aria-label*="Plus Code"], [data-value="Plus Code"]');
-      if (plusCodeElement) {
-        details.plusCode = plusCodeElement.textContent?.trim();
-      }
-
-      // Extract detailed reviews distribution (star breakdown) - Only if reviews are enabled
-      const reviewsDistribution: any = {};
-      let totalReviews = 0;
-      
-      // Only extract reviews distribution if reviews are enabled
-      if (enableReviews) {
-        // Try multiple selectors for reviews distribution
-        const distributionSelectors = [
-        '[class*="review-rating-stars"]',
-        '[class*="stars-section"]', 
-        '[role="img"][aria-label*="stars"]',
-        '[aria-label*="review"]'
-      ];
-
-      for (const selector of distributionSelectors) {
-        const elements = document.querySelectorAll(selector);
-        let found = false;
-        
-        elements.forEach((element) => {
-          const ariaLabel = element.getAttribute('aria-label') || '';
-          
-          // Try to match patterns like "5 stars, 42 reviews", "4 stars (15)", etc.
-          const patterns = [
-            /(\d+)\s+stars?[,:\s]*(\d+)\s+reviews?/i,
-            /(\d+)\s+stars?\s*\((\d+)\)/i,
-            /(\d+)\s+stars?[,:\s]+(\d+)/i
-          ];
-          
-          for (const pattern of patterns) {
-            const match = ariaLabel.match(pattern);
-            if (match) {
-              const stars = parseInt(match[1]);
-              const count = parseInt(match[2]);
-              
-              if (stars >= 1 && stars <= 5 && count > 0) {
-                switch(stars) {
-                  case 5: reviewsDistribution.fiveStar = count; break;
-                  case 4: reviewsDistribution.fourStar = count; break;
-                  case 3: reviewsDistribution.threeStar = count; break;
-                  case 2: reviewsDistribution.twoStar = count; break;
-                  case 1: reviewsDistribution.oneStar = count; break;
-                }
-                totalReviews += count;
-                found = true;
-              }
-            }
-          }
-        });
-        
-        if (found) break; // Found distribution with this selector set
-      }
-
-      // Fallback: try to extract from review counts in the page
-      if (totalReviews === 0) {
-        const reviewCountElement = document.querySelector('[aria-label*="reviews"]');
-        if (reviewCountElement) {
-          const reviewCountText = reviewCountElement.getAttribute('aria-label') || '';
-          const countMatch = reviewCountText.match(/(\d+)\s+reviews?/i);
-          if (countMatch) {
-            totalReviews = parseInt(countMatch[1]);
-            // If we can't get distribution but have total, set a reasonable default
-            if (totalReviews > 0) {
-              reviewsDistribution.fiveStar = Math.floor(totalReviews * 0.6);
-              reviewsDistribution.fourStar = Math.floor(totalReviews * 0.2);
-              reviewsDistribution.threeStar = Math.floor(totalReviews * 0.1);
-              reviewsDistribution.twoStar = Math.floor(totalReviews * 0.05);
-              reviewsDistribution.oneStar = Math.floor(totalReviews * 0.05);
-            }
-          }
-        }
-      }
-
-        if (Object.keys(reviewsDistribution).length > 0) {
-          details.reviewsDistribution = reviewsDistribution;
-        }
-      } // Close the enableReviews check
-
-      // Extract detailed Google reviews (gReviews)
-      const gReviews: GoogleReview[] = [];
-      const reviewElements = document.querySelectorAll('[data-review-id]');
-      reviewElements.forEach((reviewEl, index) => {
-        if (index < 20) { // Limit to first 20 reviews
-          const reviewerElement = reviewEl.querySelector('[class*="reviewer-name"]');
-          const reviewTextElement = reviewEl.querySelector('[class*="review-text"]');
-          const reviewRatingElement = reviewEl.querySelector('[aria-label*="Rated"]');
-          const reviewDateElement = reviewEl.querySelector('[class*="review-date"]');
-
-          const reviewer = reviewerElement?.textContent?.trim() || '';
-          const text = reviewTextElement?.textContent?.trim() || '';
-          const ratingText = reviewRatingElement?.getAttribute('aria-label') || '';
-          const ratingMatch = ratingText.match(/(\d+)/);
-          const rating = ratingMatch ? parseInt(ratingMatch[1]) : null;
-          const date = reviewDateElement?.textContent?.trim() || '';
-
-          if (reviewer && text) {
-            gReviews.push({
-              reviewer_name: reviewer,
-              review_text: text,
-              rating: rating,
-              review_date: date,
-              review_id: reviewEl.getAttribute('data-review-id')
-            });
-          }
-        }
-      });
-      if (gReviews.length > 0) {
-        details.gReviews = gReviews;
-      }
-
-      // Check if opening hours button exists (will extract hours outside of page.evaluate)
-      const hasHoursButton = !!document.querySelector('[data-item-id*="oh"], [aria-label*="Hours"], [role="button"][aria-label*="hours" i]');
-      details.hasHoursButton = hasHoursButton;
-
-      // Extract hotel-specific information
-      const hotelInfo: any = {};
-      
-      // Hotel description
-      const hotelDescElement = document.querySelector('[class*="hotel-description"], [data-value="Description"]');
-      if (hotelDescElement) {
-        hotelInfo.hotelDescription = hotelDescElement.textContent?.trim();
-      }
-
-      // Similar hotels nearby
-      const similarHotelsElements = document.querySelectorAll('[class*="similar-hotel"], [aria-label*="Similar hotels"]');
-      const similarHotels: any[] = [];
-      similarHotelsElements.forEach((element) => {
-        const hotelName = element.querySelector('[class*="hotel-name"]')?.textContent?.trim();
-        const hotelRating = element.querySelector('[aria-label*="stars"]')?.getAttribute('aria-label');
-        if (hotelName) {
-          similarHotels.push({
-            name: hotelName,
-            rating: hotelRating
-          });
-        }
-      });
-      if (similarHotels.length > 0) {
-        hotelInfo.similarHotelsNearby = similarHotels;
-      }
-
-      Object.assign(details, hotelInfo);
-
-      // Extract food and dining URLs
-      const menuElement = document.querySelector('[aria-label*="Menu"], [data-value="Menu"]');
-      if (menuElement) {
-        const menuLink = menuElement.querySelector('a');
-        details.menu = menuLink?.getAttribute('href') || menuElement.textContent?.trim();
-      }
-
-      const googleFoodElement = document.querySelector('[href*="food.google.com"]');
-      if (googleFoodElement) {
-        details.googleFoodUrl = googleFoodElement.getAttribute('href');
-      }
-
-      const reservationElement = document.querySelector('[aria-label*="Reserve"], [data-value*="Reservations"]');
-      if (reservationElement) {
-        const reserveLink = reservationElement.querySelector('a');
-        details.reserveTableUrl = reserveLink?.getAttribute('href');
-      }
-
-      // Extract "People also search for" - This is a KEY Apify feature
-      const peopleAlsoSearch: any[] = [];
-      
-      // Only extract if includePeopleAlsoSearch is enabled (default: true)
-      if (includePeopleAlsoSearch) {
-      
-      // Try multiple selectors for "People also search" section
-      const peopleAlsoSelectors = [
-        '[aria-label*="People also search"]',
-        '[data-value*="People also search"]', 
-        '[class*="people-also-search"]',
-        'div:has(span:contains("People also search"))',
-        '[role="region"]:has(span:contains("People also search"))',
-        'section[aria-labelledby*="people"]',
-        '[data-attrid*="kc:/local:related_searches"]',
-        'div[class*="related-searches"]'
-      ];
-
-      for (const selector of peopleAlsoSelectors) {
+    // Click on the "All" photos button to load image data
+    if (options?.enableImages) {
         try {
-          const sectionElement = document.querySelector(selector);
-          if (sectionElement) {
-            // Look for business cards or links within this section
-            const businessElements = sectionElement.querySelectorAll('a[href*="place"], [data-place-id], [class*="place"]');
-            
-            businessElements.forEach((element, index) => {
-              if (index < 10) { // Limit to first 10 related searches
-                const businessName = element.querySelector('h3, h4, [class*="title"], [class*="name"]')?.textContent?.trim();
-                const category = element.querySelector('[class*="category"], [class*="type"]')?.textContent?.trim();
-                const rating = element.querySelector('[aria-label*="stars"]')?.getAttribute('aria-label');
-                const reviewCount = element.querySelector('[aria-label*="reviews"]')?.textContent?.trim();
-                
-                let totalScore = null;
-                let reviewsCount = 0;
-                
-                // Parse rating
-                if (rating) {
-                  const ratingMatch = rating.match(/(\d+\.?\d*)\s*(?:stars?|out of)/i);
-                  if (ratingMatch) totalScore = parseFloat(ratingMatch[1]);
-                }
-                
-                // Parse review count  
-                if (reviewCount) {
-                  const reviewMatch = reviewCount.match(/(\d+)/);
-                  if (reviewMatch) reviewsCount = parseInt(reviewMatch[1]);
-                }
-
-                if (businessName && businessName.length > 2) {
-                  peopleAlsoSearch.push({
-                    category: category || "People also search for",
-                    title: businessName,
-                    reviewsCount: reviewsCount,
-                    totalScore: totalScore
-                  });
-                }
-              }
-            });
-            
-            // If no business cards found, try to get just text suggestions
-            if (peopleAlsoSearch.length === 0) {
-              const textElements = sectionElement.querySelectorAll('span, div, a');
-              textElements.forEach((element, index) => {
-                if (index < 8) {
-                  const text = element.textContent?.trim();
-                  if (text && text.length > 2 && !text.includes('People also search')) {
-                    peopleAlsoSearch.push({
-                      category: "People also search for", 
-                      title: text,
-                      reviewsCount: 0,
-                      totalScore: null
-                    });
-                  }
-                }
-              });
+            const allPhotosButton = await this.page.$('button[aria-label*="All photos"]');
+            if (allPhotosButton) {
+                await allPhotosButton.click();
+                await this.page.waitForNavigation({ waitUntil: 'networkidle2' });
+                // Go back to the main details page
+                await this.page.goBack({ waitUntil: 'networkidle2' });
             }
-            
-            if (peopleAlsoSearch.length > 0) break; // Found results with this selector
-          }
-        } catch (error) {
-          // Continue to next selector if this one fails
+        } catch (e) {
+            console.warn('Could not click "All photos" button or it does not exist.');
         }
-      }
-
-        if (peopleAlsoSearch.length > 0) {
-          details.peopleAlsoSearch = peopleAlsoSearch;
-        }
-      } // Close the includePeopleAlsoSearch check
-
-      // Extract nearby places
-      const nearbyPlacesElements = document.querySelectorAll('[class*="nearby-place"], [aria-label*="Nearby"]');
-      const nearbyPlaces: any[] = [];
-      nearbyPlacesElements.forEach((element) => {
-        const placeName = element.querySelector('[class*="place-name"]')?.textContent?.trim();
-        const placeDistance = element.querySelector('[class*="distance"]')?.textContent?.trim();
-        const placeCategory = element.querySelector('[class*="category"]')?.textContent?.trim();
-        
-        if (placeName) {
-          nearbyPlaces.push({
-            name: placeName,
-            distance: placeDistance,
-            category: placeCategory
-          });
-        }
-      });
-      if (nearbyPlaces.length > 0) {
-        details.nearbyPlaces = nearbyPlaces;
-      }
-
-      // Extract images count - Only if images are enabled
-      if (!options || options.enableImages !== false) {
-        const imagesElement = document.querySelector('[aria-label*="photos"], [class*="photos"]');
-        if (imagesElement) {
-          const imagesText = imagesElement.getAttribute('aria-label') || '';
-          const imagesMatch = imagesText.match(/(\d+)\s+photos/);
-          if (imagesMatch) {
-            details.imagesCount = parseInt(imagesMatch[1]);
-          }
-        }
-        
-        // Enhanced images data extraction
-        const imageCategories: string[] = [];
-        const imageSections = document.querySelectorAll('[class*="image-section"], [aria-label*="Photo"]');
-        imageSections.forEach(section => {
-          const categoryText = section.getAttribute('aria-label') || section.textContent || '';
-          if (categoryText.includes('Food') || categoryText.includes('Menu')) {
-            imageCategories.push('Food & Menu');
-          } else if (categoryText.includes('Interior')) {
-            imageCategories.push('Interior');
-          } else if (categoryText.includes('Exterior')) {
-            imageCategories.push('Exterior');
-          } else if (categoryText.includes('Other')) {
-            imageCategories.push('Other');
-          }
-        });
-        
-        if (imageCategories.length > 0) {
-          details.imageCategories = Array.from(new Set(imageCategories)); // Remove duplicates
-        }
-      }
-
-      // Extract Popular Times - KEY Apify feature
-      if (!options || options.includePopularTimes !== false) {
-        const popularTimes: PopularTime[] = [];
-        
-        // Try multiple selectors for popular times section
-        const popularTimesSelectors = [
-          '[data-value*="Popular times"]',
-          '[aria-label*="Popular times"]',
-          '[class*="popular-times"]',
-          'div:has(span:contains("Popular times"))',
-          '[role="region"]:has(span:contains("Popular times"))'
-        ];
-
-        for (const selector of popularTimesSelectors) {
-          const popularTimesSection = document.querySelector(selector);
-          if (popularTimesSection) {
-            // Look for day-by-day popular times data
-            const dayElements = popularTimesSection.querySelectorAll('[aria-label*="day"], [class*="day"]');
-            
-            dayElements.forEach((dayElement, dayIndex) => {
-              const dayName = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][dayIndex];
-              const hourlyData: HourlyData[] = [];
-              
-              // Extract hourly popularity data
-              const hourElements = dayElement.querySelectorAll('[class*="hour"], [data-hour]');
-              hourElements.forEach((hourElement, hourIndex) => {
-                const htmlElement = hourElement as HTMLElement;
-                const popularityLevel = hourElement.getAttribute('aria-label') || htmlElement.style.height || '';
-                let popularityPercentage = 0;
-                
-                // Try to extract popularity percentage from various sources
-                if (popularityLevel) {
-                  const percentMatch = popularityLevel.match(/(\d+)%/);
-                  if (percentMatch) {
-                    popularityPercentage = parseInt(percentMatch[1]);
-                  } else {
-                    // Fallback: estimate from height or other indicators
-                    const heightMatch = popularityLevel.match(/height:\s*(\d+)%/);
-                    if (heightMatch) {
-                      popularityPercentage = parseInt(heightMatch[1]);
-                    }
-                  }
-                }
-                
-                hourlyData.push({
-                  hour: hourIndex,
-                  popularityPercentage: popularityPercentage
-                });
-              });
-              
-              if (hourlyData.length > 0) {
-                popularTimes.push({
-                  day: dayName,
-                  hourlyData: hourlyData
-                });
-              }
-            });
-            
-            if (popularTimes.length > 0) break; // Found data with this selector
-          }
-        }
-        
-        if (popularTimes.length > 0) {
-          details.popularTimes = popularTimes;
-        }
-      }
-
-      // Extract Additional Business Information (Service options, Accessibility, etc.) - KEY Apify feature
-      const additionalInfo: any = {};
-      
-      // Service options
-      const serviceOptions: any[] = [];
-      const serviceElements = document.querySelectorAll('[data-value*="Service"], [aria-label*="Service options"]');
-      serviceElements.forEach(element => {
-        const serviceName = element.textContent?.trim();
-        if (serviceName) {
-          const isAvailable = !element.querySelector('[aria-label*="No"]');
-          const serviceObj: any = {};
-          serviceObj[serviceName] = isAvailable;
-          serviceOptions.push(serviceObj);
-        }
-      });
-      if (serviceOptions.length > 0) {
-        additionalInfo["Service options"] = serviceOptions;
-      }
-
-      // Accessibility features
-      const accessibilityOptions: any[] = [];
-      const accessibilityElements = document.querySelectorAll('[data-value*="Accessibility"], [aria-label*="Wheelchair"], [aria-label*="accessible"]');
-      accessibilityElements.forEach(element => {
-        const feature = element.textContent?.trim() || element.getAttribute('aria-label');
-        if (feature) {
-          const isAvailable = !element.querySelector('[aria-label*="No"]') && !feature.includes('No');
-          const featureObj: any = {};
-          featureObj[feature] = isAvailable;
-          accessibilityOptions.push(featureObj);
-        }
-      });
-      if (accessibilityOptions.length > 0) {
-        additionalInfo["Accessibility"] = accessibilityOptions;
-      }
-
-      // Offerings
-      const offerings: any[] = [];
-      const offeringElements = document.querySelectorAll('[data-value*="Offerings"], [aria-label*="Comfort food"], [aria-label*="Healthy options"]');
-      offeringElements.forEach(element => {
-        const offering = element.textContent?.trim() || element.getAttribute('aria-label');
-        if (offering) {
-          const isAvailable = !element.querySelector('[aria-label*="No"]');
-          const offeringObj: any = {};
-          offeringObj[offering] = isAvailable;
-          offerings.push(offeringObj);
-        }
-      });
-      if (offerings.length > 0) {
-        additionalInfo["Offerings"] = offerings;
-      }
-
-      // Payment options
-      const payments: any[] = [];
-      const paymentElements = document.querySelectorAll('[data-value*="Payment"], [aria-label*="Credit cards"], [aria-label*="Cash"]');
-      paymentElements.forEach(element => {
-        const paymentMethod = element.textContent?.trim() || element.getAttribute('aria-label');
-        if (paymentMethod) {
-          const isAccepted = !element.querySelector('[aria-label*="No"]');
-          const paymentObj: any = {};
-          paymentObj[paymentMethod] = isAccepted;
-          payments.push(paymentObj);
-        }
-      });
-      if (payments.length > 0) {
-        additionalInfo["Payments"] = payments;
-      }
-
-      if (Object.keys(additionalInfo).length > 0) {
-        details.additionalInfo = additionalInfo;
-      }
-
-      // Extract Reviews Tags - KEY Apify feature
-      const reviewsTags: any[] = [];
-      const reviewTagElements = document.querySelectorAll('[data-value*="tag"], [class*="review-tag"], [aria-label*="mentioned"]');
-      reviewTagElements.forEach(element => {
-        const tagText = element.textContent?.trim();
-        if (tagText) {
-          const countMatch = tagText.match(/\((\d+)\)/);
-          const count = countMatch ? parseInt(countMatch[1]) : 1;
-          const title = tagText.replace(/\(\d+\)/, '').trim();
-          
-          if (title.length > 1) {
-            reviewsTags.push({
-              title: title,
-              count: count
-            });
-          }
-        }
-      });
-      if (reviewsTags.length > 0) {
-        details.reviewsTags = reviewsTags;
-      }
-
-      // Extract full Images data with metadata - KEY Apify feature  
-      if (!options || options.enableImages !== false) {
-        const images: any[] = [];
-        const imageUrls: string[] = [];
-        
-        const imageElements = document.querySelectorAll('img[src*="googleusercontent"], [role="img"] img');
-        imageElements.forEach((img, index) => {
-          if (index < 20) { // Limit to first 20 images
-            const imageUrl = img.getAttribute('src') || '';
-            if (imageUrl.includes('googleusercontent')) {
-              // Extract high-res version
-              const highResUrl = imageUrl.replace(/=w\d+-h\d+-k-no/, '=w1920-h1080-k-no');
-              imageUrls.push(highResUrl);
-              
-              // Try to extract metadata
-              const parentElement = img.closest('[data-photo-index], [aria-label]');
-              const authorName = parentElement?.querySelector('[aria-label*="by"], [class*="author"]')?.textContent?.trim();
-              const uploadDate = parentElement?.querySelector('[class*="date"]')?.textContent?.trim();
-              
-              images.push({
-                imageUrl: highResUrl,
-                authorName: authorName || null,
-                authorUrl: null, // Would need more complex extraction
-                uploadedAt: uploadDate || null
-              });
-            }
-          }
-        });
-        
-        if (images.length > 0) {
-          details.images = images;
-          details.imageUrls = imageUrls;
-        }
-      }
-
-      // Extract Questions and Answers
-      const questionsAndAnswers: any[] = [];
-      const qnaElements = document.querySelectorAll('[data-value*="question"], [class*="question"]');
-      qnaElements.forEach(element => {
-        const questionText = element.querySelector('[class*="question-text"]')?.textContent?.trim();
-        const answerText = element.querySelector('[class*="answer-text"]')?.textContent?.trim();
-        
-        if (questionText) {
-          questionsAndAnswers.push({
-            question: questionText,
-            answer: answerText || null
-          });
-        }
-      });
-      if (questionsAndAnswers.length > 0) {
-        details.questionsAndAnswers = questionsAndAnswers;
-      }
-
-      // Extract booking/ordering links
-      const tableReservationLinks: string[] = [];
-      const bookingLinks: string[] = [];
-      const orderBy: any[] = [];
-      
-      const bookingElements = document.querySelectorAll('a[href*="booking"], a[href*="reservation"], a[href*="order"]');
-      bookingElements.forEach(element => {
-        const href = element.getAttribute('href') || '';
-        const text = element.textContent?.trim() || '';
-        
-        if (href.includes('reservation') || text.toLowerCase().includes('reserv')) {
-          tableReservationLinks.push(href);
-        } else if (href.includes('booking')) {
-          bookingLinks.push(href);
-        } else if (href.includes('order') || text.toLowerCase().includes('order')) {
-          orderBy.push({
-            name: text,
-            orderUrl: href
-          });
-        }
-      });
-      
-      if (tableReservationLinks.length > 0) details.tableReservationLinks = tableReservationLinks;
-      if (bookingLinks.length > 0) details.bookingLinks = bookingLinks;
-      if (orderBy.length > 0) details.orderBy = orderBy;
-
-      // Extract closure information
-      const closureElement = document.querySelector('[aria-label*="Permanently closed"], [class*="permanently-closed"]');
-      if (closureElement) {
-        details.permanentlyClosed = true;
-      }
-
-      const tempClosedElement = document.querySelector('[aria-label*="Temporarily closed"], [class*="temporarily-closed"]');
-      if (tempClosedElement) {
-        details.temporarilyClosed = true;
-      }
-
-      return details;
-    });
-
-    // Extract opening hours properly outside of page.evaluate if button exists
-    if (details.hasHoursButton) {
-      try {
-        // Click hours button using multiple possible selectors
-        const hoursButtonClicked = await this.page?.evaluate(() => {
-          const selectors = [
-            '[data-item-id*="oh"]',
-            '[aria-label*="Hours"]',
-            '[role="button"][aria-label*="hours" i]',
-            'button[aria-label*="hours" i]'
-          ];
-          
-          for (const selector of selectors) {
-            const button = document.querySelector(selector) as HTMLElement;
-            if (button) {
-              button.click();
-              return true;
-            }
-          }
-          return false;
-        });
-
-        if (hoursButtonClicked) {
-          // Wait for hours content to load
-          await this.delay(1500);
-          
-          // Extract opening hours
-          const openingHours = await this.page?.evaluate(() => {
-            const hours: any[] = [];
-            
-            // Try multiple selectors for hours content
-            const hourSelectors = [
-              '[class*="fontBodyMedium"]',
-              '[role="text"]',
-              '[data-value*="hour"]',
-              'div[aria-label*="hour" i]'
-            ];
-            
-            for (const selector of hourSelectors) {
-              const elements = document.querySelectorAll(selector);
-              
-              elements.forEach((element) => {
-                const text = element.textContent?.trim() || '';
-                
-                // Look for day-hour patterns (Monday 9:00 AM – 5:00 PM) or closed indicators
-                if (text.includes(':') || text.toLowerCase().includes('closed') || 
-                    text.match(/^(mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)/i)) {
-                  
-                  // Parse day and hours
-                  const dayMatch = text.match(/^(mon|tue|wed|thu|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)/i);
-                  if (dayMatch) {
-                    const day = dayMatch[0];
-                    const hoursText = text.replace(dayMatch[0], '').trim() || 'Hours not specified';
-                    
-                    // Avoid duplicates
-                    if (!hours.some(h => h.day.toLowerCase() === day.toLowerCase())) {
-                      hours.push({ day, hours: hoursText });
-                    }
-                  }
-                }
-              });
-              
-              // If we found hours, break out of selector loop
-              if (hours.length > 0) break;
-            }
-            
-            return hours;
-          });
-          
-          if (openingHours && openingHours.length > 0) {
-            details.openingHours = openingHours;
-          }
-        }
-      } catch (error) {
-        console.error('Error extracting opening hours:', error);
-        // Don't fail the entire extraction if hours extraction fails
-      }
     }
 
-    // Clean up the temporary hasHoursButton flag
-    delete details.hasHoursButton;
+    const details = await this.page.evaluate((opts) => {
+        const getText = (el: Element | null, selector: string) => el?.querySelector(selector)?.textContent?.trim() || null;
+        const getAttribute = (el: Element | null, selector: string, attr: string) => el?.querySelector(selector)?.getAttribute(attr) || null;
+
+        const mainContainer = document.body;
+        const details: any = {};
+
+        // Basic contact info
+        details.phone = getText(mainContainer, 'button[data-item-id*="phone"]');
+        details.website = getText(mainContainer, 'a[data-item-id="authority"]');
+        details.address = getText(mainContainer, 'button[data-item-id="address"]');
+        details.description = mainContainer.querySelector('.PYvSYb')?.textContent?.trim();
+
+        // Opening Hours
+        const hoursButton = mainContainer.querySelector('[data-item-id*="oh"] button[aria-expanded]');
+        if (hoursButton) {
+            const hoursData: { day: string, hours: string }[] = [];
+            const rows = mainContainer.querySelectorAll('.y0A6uc');
+            rows.forEach(row => {
+                const day = row.querySelector('.ylH6lf')?.textContent?.trim();
+                const hours = row.querySelector('.mxS6k_l1_1_1')?.textContent?.trim();
+                if (day && hours) {
+                    hoursData.push({ day, hours });
+                }
+            });
+            details.openingHours = hoursData;
+        }
+
+        // Services & more (additionalInfo)
+        const additionalInfo: any = {};
+        const infoSections = mainContainer.querySelectorAll('.iP2t7d');
+        infoSections.forEach(section => {
+            const title = section.querySelector('.iL3Qke')?.textContent?.trim();
+            if (title) {
+                const items: any[] = [];
+                section.querySelectorAll('.b3v35d').forEach(item => {
+                    const itemName = item.textContent?.trim();
+                    const isAvailable = !item.querySelector('.Hk4XGb'); // Check for 'Not available' icon
+                    if (itemName) {
+                        items.push({ [itemName]: isAvailable });
+                    }
+                });
+                additionalInfo[title] = items;
+            }
+        });
+        details.additionalInfo = additionalInfo;
+        
+        // Hotel specific data
+        details.hotelStars = getText(mainContainer, '.Yl5Udc');
+        
+        // "People also search for"
+        const peopleAlsoSearch: any[] = [];
+        const relatedSearchesContainer = mainContainer.querySelector('.see-more-container');
+        if (relatedSearchesContainer) {
+            relatedSearchesContainer.querySelectorAll('.Y1j9w').forEach(item => {
+                peopleAlsoSearch.push({
+                    title: getText(item, '.fontHeadlineSmall'),
+                    totalScore: parseFloat(getText(item, '.MW4etd') || '0'),
+                    reviewsCount: parseInt(getText(item, '.UY7F9')?.replace(/[\(\),]/g, '') || '0'),
+                });
+            });
+        }
+        details.peopleAlsoSearch = peopleAlsoSearch;
+        
+        // Review Tags
+        const reviewsTags: any[] = [];
+        mainContainer.querySelectorAll('.e2moi').forEach(tag => {
+            const title = tag.textContent?.trim().split(' ')[0];
+            const count = parseInt(tag.textContent?.trim().split(' ')[1] || '0');
+            if (title && count) {
+                reviewsTags.push({ title, count });
+            }
+        });
+        details.reviewsTags = reviewsTags;
+
+        // Image URLs
+        const images: any[] = [];
+        mainContainer.querySelectorAll('button[jsaction*="pane.heroHeaderImage.click"] img').forEach(img => {
+            const url = img.getAttribute('src');
+            if (url) {
+                images.push({ imageUrl: url.replace(/=w\d+-h\d+/, '=w1920-h1080') });
+            }
+        });
+        details.images = images;
+
+        return details;
+    }, options);
+
+
+    // --- Reviews (handled outside evaluate for scrolling) ---
+    if (options?.enableReviews) {
+        details.gReviews = await this.scrapeReviews(options.maxReviews || 100);
+    }
 
     return details;
   }

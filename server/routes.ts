@@ -8,8 +8,6 @@ import { z } from "zod";
 
 export async function registerRoutes(app: Express): Promise<Server> {
   const scraper = new GoogleMapsScraper();
-  const contactEnrichment = new ContactEnrichmentService();
-  const leadsEnrichment = new LeadsEnrichmentService();
 
   // Get all scraping jobs
   app.get("/api/jobs", async (req, res) => {
@@ -140,11 +138,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Initialize scraper
       await scraper.initialize();
 
+      const contactEnrichment = new ContactEnrichmentService(scraper.getBrowser());
+      const leadsEnrichment = new LeadsEnrichmentService();
+
       // Start scraping
+      const searchMethod = job.customGeolocation ? 'customGeolocation' : (job.searchMethod as 'search_location' | 'direct_urls' | 'place_ids' | 'coordinates') || 'search_location';
+
       const results = await scraper.scrapeBusinesses({
-        searchMethod: (job.searchMethod as 'search_location' | 'direct_urls' | 'place_ids' | 'coordinates') || 'search_location',
+        searchMethod,
         searchTerms: job.searchTerms,
         location: job.location || undefined,
+        customGeolocation: job.customGeolocation,
         categories: job.categories || [],
         maxResults: job.maxResults || 1000,
         searchRadius: job.searchRadius || 10,
